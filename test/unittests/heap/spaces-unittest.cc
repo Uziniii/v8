@@ -4,15 +4,18 @@
 
 #include "src/heap/spaces.h"
 
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "include/v8-platform.h"
 #include "src/base/bounded-page-allocator.h"
 #include "src/base/macros.h"
+#include "src/base/platform/mutex.h"
 #include "src/base/platform/platform.h"
 #include "src/base/region-allocator.h"
 #include "src/common/globals.h"
@@ -1571,6 +1574,139 @@ TEST_F(SpacesTest, EagerDiscardingInCollectAllAvailableGarbage) {
   // The pooled chunk count is IsolateGroup-wide, so this relies on the fixture
   // isolate being the only isolate in the group.
   EXPECT_EQ(0u, heap()->memory_allocator()->GetPooledChunksCount());
+}
+
+namespace {
+
+class CapturingDelayedTaskPlatform final : public TestPlatform {
+ public:
+  explicit CapturingDelayedTaskPlatform(v8::Platform* default_platform)
+      : TestPlatform(default_platform) {}
+
+  void PostDelayedTaskOnWorkerThreadImpl(
+      v8::TaskPriority priority, std::unique_ptr<v8::Task> task,
+      double delay_in_seconds, const v8::SourceLocation& location) override {
+    base::MutexGuard guard(&mutex_);
+    delayed_tasks_.emplace_back(delay_in_seconds, std::move(task));
+  }
+
+  size_t DelayedTaskCount() const {
+    base::MutexGuard guard(&mutex_);
+    return delayed_tasks_.size();
+  }
+
+  // Pops, runs, and destroys the next delayed task so CancelableTask
+  // unregisters itself from CancelableTaskManager before returning.
+  double RunNextDelayedTask() {
+    std::pair<double, std::unique_ptr<v8::Task>> entry;
+    {
+      base::MutexGuard guard(&mutex_);
+      CHECK(!delayed_tasks_.empty());
+      entry = std::move(delayed_tasks_.front());
+      delayed_tasks_.pop_front();
+    }
+    entry.second->Run();
+    return entry.first;
+  }
+
+  void TearDownPlatform() override {
+    base::MutexGuard guard(&mutex_);
+    delayed_tasks_.clear();
+  }
+
+ private:
+  mutable base::Mutex mutex_;
+  std::deque<std::pair<double, std::unique_ptr<v8::Task>>> delayed_tasks_;
+};
+
+class ScopedMemoryPool final {
+ public:
+  ScopedMemoryPool(CapturingDelayedTaskPlatform& platform, IsolateGroup* group,
+                   MemoryPool::Config config)
+      : platform_(platform), pool_(group, config) {}
+  ~ScopedMemoryPool() {
+    pool_.ReleaseAllImmediately();
+    pool_.TearDown();
+    // Destroy any remaining captured CancelableTasks while
+    // pool_.cancellable_task_manager_ is still alive.
+    platform_.TearDownPlatform();
+  }
+
+  MemoryPool& pool() { return pool_; }
+
+ private:
+  CapturingDelayedTaskPlatform& platform_;
+  MemoryPool pool_;
+};
+
+using MemoryPoolReleaseTaskTest =
+    WithCustomPlatformMixin<TestWithPlatform, CapturingDelayedTaskPlatform>;
+
+}  // namespace
+
+TEST_F(MemoryPoolReleaseTaskTest, RearmsReleaseTaskAfterPoolEmptied) {
+  constexpr size_t kTimeoutSec = 8;
+  ScopedMemoryPool scoped_pool(
+      custom_platform(), nullptr,
+      MemoryPool::Config{.timeout_in_sec = kTimeoutSec});
+  MemoryPool& pool = scoped_pool.pool();
+  v8::PageAllocator* page_allocator = GetPlatformPageAllocator();
+  const size_t alloc_size = page_allocator->AllocatePageSize();
+
+  auto make_reservation = [&]() {
+    VirtualMemory vm(page_allocator, alloc_size);
+    CHECK(vm.IsReserved());
+    return vm;
+  };
+
+  // AddLarge() with no pooled pages should not arm a release task.
+  std::vector<LargePage*> empty_large_pages;
+  pool.AddLarge(nullptr, empty_large_pages);
+  EXPECT_EQ(0u, custom_platform().DelayedTaskCount());
+
+  // First pooled entry should schedule a delayed release task using the
+  // configured timeout (not delay=0) and avoid duplicate tasks while armed.
+  pool.AddZoneReservation(nullptr, make_reservation());
+  ASSERT_EQ(1u, custom_platform().DelayedTaskCount());
+  pool.AddZoneReservation(nullptr, make_reservation());
+  EXPECT_EQ(1u, custom_platform().DelayedTaskCount());
+
+  // Drain the pool before the task fires. Running the task sees an empty pool
+  // and must stop reposting while clearing the armed state.
+  EXPECT_TRUE(pool.RemoveZoneReservation(nullptr).has_value());
+  EXPECT_TRUE(pool.RemoveZoneReservation(nullptr).has_value());
+  EXPECT_FALSE(pool.RemoveZoneReservation(nullptr).has_value());
+
+  EXPECT_DOUBLE_EQ(static_cast<double>(kTimeoutSec),
+                   custom_platform().RunNextDelayedTask());
+  EXPECT_EQ(0u, custom_platform().DelayedTaskCount());
+
+  // Adding a new entry shortly afterwards must immediately re-arm a delayed
+  // release task instead of suppressing scheduling until timeout + slack.
+  pool.AddZoneReservation(nullptr, make_reservation());
+  ASSERT_EQ(1u, custom_platform().DelayedTaskCount());
+
+  // Adding another entry after the task was armed places it in the next epoch,
+  // so it must survive the first tick and be reclaimed on the reposted tick.
+  pool.AddZoneReservation(nullptr, make_reservation());
+  EXPECT_EQ(1u, custom_platform().DelayedTaskCount());
+
+  EXPECT_DOUBLE_EQ(static_cast<double>(kTimeoutSec),
+                   custom_platform().RunNextDelayedTask());
+  ASSERT_EQ(1u, custom_platform().DelayedTaskCount());
+
+  EXPECT_DOUBLE_EQ(static_cast<double>(kTimeoutSec),
+                   custom_platform().RunNextDelayedTask());
+  EXPECT_FALSE(pool.RemoveZoneReservation(nullptr).has_value());
+  EXPECT_EQ(0u, custom_platform().DelayedTaskCount());
+
+  // If the target CancelableTaskManager is already canceled, registering the
+  // task yields kInvalidTaskId; TryPostDelayedReleaseTask() must roll back
+  // posted_time_ and avoid posting a dead task.
+  pool.CancelAndWaitForTaskToFinishForTesting();
+  pool.ReenableTaskForTesting();
+  pool.AddZoneReservation(nullptr, make_reservation());
+  EXPECT_EQ(0u, custom_platform().DelayedTaskCount());
 }
 
 }  // namespace internal

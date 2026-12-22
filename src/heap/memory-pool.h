@@ -72,7 +72,7 @@ class PooledPage final {
 // pool can immediately be reused by some other Isolate.
 //
 // Currently used for pages and zone reservations.
-class MemoryPool final {
+class V8_EXPORT_PRIVATE MemoryPool final {
   using Epoch = PooledPage::Epoch;
 
  public:
@@ -127,7 +127,7 @@ class MemoryPool final {
   void ReleaseOnTearDown(Isolate* isolate);
 
   // Releases the pooled pages of a specific isolate immediately.
-  V8_EXPORT_PRIVATE void ReleaseImmediately(Isolate* isolate);
+  void ReleaseImmediately(Isolate* isolate);
 
   // Releases all the pooled pages immediately.
   void ReleaseAllImmediately();
@@ -148,8 +148,8 @@ class MemoryPool final {
   size_t GetTotalCount() const;
 
   // Cancels the background releasing task.
-  V8_EXPORT_PRIVATE void CancelAndWaitForTaskToFinishForTesting();
-  V8_EXPORT_PRIVATE void ReenableTaskForTesting();
+  void CancelAndWaitForTaskToFinishForTesting();
+  void ReenableTaskForTesting();
 
  private:
   class ReleasePooledChunksTask;
@@ -182,6 +182,7 @@ class MemoryPool final {
     size_t Size() const;
     size_t LocalSize(Isolate* isolate) const;
     size_t SharedSize() const;
+    bool IsEmpty() const;
 
    private:
     const MemoryPool::Config config_;
@@ -204,10 +205,11 @@ class MemoryPool final {
 
     void TearDown();
     size_t ComputeTotalSize() const;
+    bool IsEmpty() const;
 
    private:
     const MemoryPool::Config config_;
-    base::Mutex mutex_;
+    mutable base::Mutex mutex_;
     std::vector<PooledPage> pages_;
     size_t total_size_ = 0;
   };
@@ -233,8 +235,11 @@ class MemoryPool final {
     bool pool_emptied = false;
   };
 
-  void PostDelayedReleaseTask(Isolate* isolate, base::TimeDelta delay);
+  void TryPostDelayedReleaseTask(Isolate* isolate, base::TimeDelta delay,
+                                 base::TimeTicks expected_posted_time,
+                                 base::TimeTicks now);
   void PostDelayedReleaseTaskIfNeeded(Isolate* isolate);
+  bool IsEmpty() const;
 
   IsolateGroup* const isolate_group_;
   const Config config_;
@@ -250,7 +255,11 @@ class MemoryPool final {
   ReleaseStats ReleaseUpTo(Epoch release_epoch);
 
   std::atomic<Epoch> current_epoch_{0};
-  std::atomic<base::TimeTicks> posted_time_;
+  // Null when no release task is armed; otherwise the timestamp token of the
+  // currently active ReleasePooledChunksTask. Callers claim ownership by
+  // CAS-updating `posted_time_` in TryPostDelayedReleaseTask(), and the task
+  // matches its token via CAS before reposting or clearing it.
+  std::atomic<base::TimeTicks> posted_time_{};
   std::unique_ptr<CancelableTaskManager> cancellable_task_manager_;
 
   static_assert(std::atomic<base::TimeTicks>::is_always_lock_free);

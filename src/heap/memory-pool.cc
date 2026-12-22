@@ -203,6 +203,12 @@ size_t MemoryPool::PoolImpl<PoolEntry>::SharedSize() const {
 }
 
 template <typename PoolEntry>
+bool MemoryPool::PoolImpl<PoolEntry>::IsEmpty() const {
+  base::MutexGuard guard(&mutex_);
+  return local_pools_.empty() && shared_pool_.empty();
+}
+
+template <typename PoolEntry>
 MemoryPool::PoolReleaseStats MemoryPool::PoolImpl<PoolEntry>::ReleaseUpTo(
     Epoch release_epoch) {
   std::vector<PoolEntry> entries_to_free;
@@ -330,6 +336,11 @@ size_t MemoryPool::LargePagePoolImpl::ComputeTotalSize() const {
   return result;
 }
 
+bool MemoryPool::LargePagePoolImpl::IsEmpty() const {
+  base::MutexGuard guard(&mutex_);
+  return pages_.empty();
+}
+
 void MemoryPool::LargePagePoolImpl::TearDown() { CHECK(pages_.empty()); }
 
 PooledPage MemoryPool::CreatePooledPage(NormalPage* metadata) {
@@ -402,6 +413,10 @@ size_t MemoryPool::GetSharedCount() const { return page_pool_.SharedSize(); }
 
 size_t MemoryPool::GetTotalCount() const { return page_pool_.Size(); }
 
+bool MemoryPool::IsEmpty() const {
+  return page_pool_.IsEmpty() && zone_pool_.IsEmpty() && large_pool_.IsEmpty();
+}
+
 void MemoryPool::Add(Isolate* isolate, MutablePage* page) {
   DCHECK_NOT_NULL(isolate);
   page_pool_.PutLocal(
@@ -421,9 +436,12 @@ std::optional<PooledPage::Result> MemoryPool::Remove(Isolate* isolate) {
 }
 
 void MemoryPool::AddLarge(Isolate* isolate, std::vector<LargePage*>& pages) {
-  large_pool_.Add(pages, current_epoch_.load(std::memory_order_relaxed));
-  PostDelayedReleaseTaskIfNeeded(isolate);
+  if (pages.empty()) return;
+  if (large_pool_.Add(pages, current_epoch_.load(std::memory_order_relaxed))) {
+    PostDelayedReleaseTaskIfNeeded(isolate);
+  }
 }
+
 std::optional<PooledPage::Result> MemoryPool::RemoveLarge(Isolate* isolate,
                                                           size_t chunk_size) {
   return large_pool_.Remove(isolate, chunk_size);
@@ -449,7 +467,8 @@ std::optional<VirtualMemory> MemoryPool::RemoveZoneReservation(
 class MemoryPool::ReleasePooledChunksTask final : public CancelableTask {
  public:
   ReleasePooledChunksTask(MemoryPool::Config config, Isolate* isolate,
-                          MemoryPool* pool, Epoch release_epoch)
+                          MemoryPool* pool, Epoch release_epoch,
+                          base::TimeTicks posted_time)
       // If --single-threaded is on, attach the task to the CTM of the current
       // isolate, since the isolate may die before the task runner.
       : CancelableTask(config.single_threaded && isolate
@@ -458,7 +477,8 @@ class MemoryPool::ReleasePooledChunksTask final : public CancelableTask {
         config_(config),
         isolate_(isolate),
         pool_(pool),
-        release_epoch_(release_epoch) {}
+        release_epoch_(release_epoch),
+        posted_time_(posted_time) {}
 
   ~ReleasePooledChunksTask() override = default;
   ReleasePooledChunksTask(const ReleasePooledChunksTask&) = delete;
@@ -468,8 +488,8 @@ class MemoryPool::ReleasePooledChunksTask final : public CancelableTask {
   void RunInternal() override {
     const ReleaseStats stats = pool_->ReleaseUpTo(release_epoch_);
     if (config_.trace_gc_nvp) {
-      // Run printing on *some* isolate. The isolate_ field may be destroyed -
-      // it's only used for posting a task on the single threaded configuration.
+      // Run printing on *some* isolate. `isolate_` is nullptr in
+      // multi-threaded mode and only set in --single-threaded mode.
       pool_->isolate_group_->FindAnotherIsolateLocked(
           nullptr, [&stats](Isolate* isolate) {
             isolate->PrintWithTimestamp(
@@ -481,8 +501,23 @@ class MemoryPool::ReleasePooledChunksTask final : public CancelableTask {
     }
     // Repost itself to the next heartbeat only if pool is not fully emptied.
     if (!stats.pool_emptied) {
-      pool_->PostDelayedReleaseTask(
-          isolate_, base::TimeDelta::FromSeconds(config_.timeout_in_sec));
+      pool_->TryPostDelayedReleaseTask(
+          isolate_, base::TimeDelta::FromSeconds(config_.timeout_in_sec),
+          posted_time_, base::TimeTicks::Now());
+    } else {
+      // Clear posted_time_ only if this task is still the active one, so
+      // subsequent Add*() calls know no release task is armed. The sub-pool
+      // mutexes acquired inside IsEmpty() synchronize with Add*() so either
+      // IsEmpty() observes a concurrent insertion or Add*() observes the
+      // cleared posted_time_.
+      base::TimeTicks expected_posted_time = posted_time_;
+      if (pool_->posted_time_.compare_exchange_strong(
+              expected_posted_time, base::TimeTicks(),
+              std::memory_order_acq_rel)) {
+        if (!pool_->IsEmpty()) {
+          pool_->PostDelayedReleaseTaskIfNeeded(isolate_);
+        }
+      }
     }
   }
 
@@ -490,29 +525,48 @@ class MemoryPool::ReleasePooledChunksTask final : public CancelableTask {
   Isolate* const isolate_;
   MemoryPool* const pool_;
   const Epoch release_epoch_;
+  const base::TimeTicks posted_time_;
 };
 
-void MemoryPool::PostDelayedReleaseTask(Isolate* isolate,
-                                        base::TimeDelta delay) {
+void MemoryPool::TryPostDelayedReleaseTask(Isolate* isolate,
+                                           base::TimeDelta delay,
+                                           base::TimeTicks expected_posted_time,
+                                           base::TimeTicks now) {
   DCHECK(config_.timeout_in_sec != 0);
-  DCHECK(!task_disabled_.load());
-  // With these scheme, a pooled page may be reclaimed in [timeout, 2 * timeout)
-  // second. This helps to prevent the case when a page is too prematurely
+  if (task_disabled_.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (!posted_time_.compare_exchange_strong(expected_posted_time, now,
+                                            std::memory_order_acq_rel)) {
+    return;
+  }
+  if (task_disabled_.load(std::memory_order_acquire)) {
+    posted_time_.compare_exchange_strong(now, base::TimeTicks(),
+                                         std::memory_order_acq_rel);
+    return;
+  }
+  // With this scheme, a pooled page may be reclaimed in [timeout, 2 * timeout)
+  // seconds. This helps to prevent the case when a page is too prematurely
   // freed, e.g. when a GC runs right before the task is executed.
   const Epoch release_epoch =
       current_epoch_.fetch_add(1, std::memory_order_relaxed);
-  auto task = std::make_unique<ReleasePooledChunksTask>(config_, isolate, this,
-                                                        release_epoch);
-  if (config_.single_threaded && isolate) {
-    isolate->task_runner()->PostDelayedTask(std::move(task),
-                                            delay.InSecondsF());
+  Isolate* task_isolate = config_.single_threaded ? isolate : nullptr;
+  auto task = std::make_unique<ReleasePooledChunksTask>(
+      config_, task_isolate, this, release_epoch, now);
+  if (task->id() == CancelableTaskManager::kInvalidTaskId) {
+    posted_time_.compare_exchange_strong(now, base::TimeTicks(),
+                                         std::memory_order_acq_rel);
+    return;
+  }
+  if (config_.single_threaded && task_isolate) {
+    task_isolate->task_runner()->PostDelayedTask(std::move(task),
+                                                 delay.InSecondsF());
   } else {
     // We use priority `kUserVisible` to avoid priority inversion with the main
     // thread when taking a global lock to work with the memory pool.
     V8::GetCurrentPlatform()->PostDelayedTaskOnWorkerThread(
         TaskPriority::kUserVisible, std::move(task), delay.InSecondsF());
   }
-  posted_time_.store(base::TimeTicks::Now(), std::memory_order_relaxed);
 }
 
 void MemoryPool::PostDelayedReleaseTaskIfNeeded(Isolate* isolate) {
@@ -520,23 +574,32 @@ void MemoryPool::PostDelayedReleaseTaskIfNeeded(Isolate* isolate) {
   // the worker thread on which the task was scheduled has died.
   static constexpr base::TimeDelta kTimeSlack = base::TimeDelta::FromSeconds(4);
   const size_t pool_timeout = config_.timeout_in_sec;
-  if (pool_timeout == 0 || task_disabled_.load()) return;
-
-  const base::TimeDelta delta =
-      base::TimeDelta::FromSeconds(pool_timeout) + kTimeSlack;
-  const base::TimeTicks now = base::TimeTicks::Now();
-  const base::TimeTicks deadline =
-      posted_time_.load(std::memory_order_relaxed) + delta;
-  if (now > deadline) {
-    PostDelayedReleaseTask(isolate, base::TimeDelta());
+  if (pool_timeout == 0 || task_disabled_.load(std::memory_order_acquire)) {
+    return;
   }
+
+  const base::TimeTicks last_posted =
+      posted_time_.load(std::memory_order_acquire);
+  const base::TimeTicks now = base::TimeTicks::Now();
+  const base::TimeDelta timeout = base::TimeDelta::FromSeconds(pool_timeout);
+  if (!last_posted.IsNull() && now <= last_posted + timeout + kTimeSlack) {
+    return;
+  }
+  // Wait `timeout` when arming from a disarmed pool; use zero delay only when
+  // recovering from a previously scheduled task that is overdue.
+  const base::TimeDelta delay =
+      last_posted.IsNull() ? timeout : base::TimeDelta();
+  TryPostDelayedReleaseTask(isolate, delay, last_posted, now);
 }
 
 void MemoryPool::CancelAndWaitForTaskToFinishForTesting() {
+  task_disabled_.store(true, std::memory_order_release);
   cancellable_task_manager_->CancelAndWait();
-  task_disabled_.store(true);
+  posted_time_.store(base::TimeTicks(), std::memory_order_release);
 }
 
-void MemoryPool::ReenableTaskForTesting() { task_disabled_.store(false); }
+void MemoryPool::ReenableTaskForTesting() {
+  task_disabled_.store(false, std::memory_order_release);
+}
 
 }  // namespace v8::internal
